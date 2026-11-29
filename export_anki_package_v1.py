@@ -3,10 +3,12 @@
 import argparse
 import hashlib
 import html
+import itertools
 import json
 import re
 import sqlite3
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -721,6 +723,32 @@ def verify_package(
     }
 
 
+def write_package_scoped(package: genanki.Package, output_path: Path) -> None:
+    """Assemble the legacy package while owning the intermediate DB lifetime.
+
+    genanki 0.13.1 write_to_file leaves its mkstemp database behind. Reuse its
+    write_to_db implementation, keeping the same package members and IDs.
+    """
+    with tempfile.TemporaryDirectory(prefix="jasonos-anki-export-") as raw:
+        database = Path(raw) / "collection.anki2"
+        conn = sqlite3.connect(database)
+        try:
+            timestamp = time.time()
+            package.write_to_db(conn.cursor(), timestamp,
+                                itertools.count(int(timestamp * 1000)))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with zipfile.ZipFile(output_path, "w") as archive:
+            archive.write(database, "collection.anki2")
+            media_map = {index: Path(path).name
+                         for index, path in enumerate(package.media_files)}
+            archive.writestr("media", json.dumps(media_map))
+            for index, path in enumerate(package.media_files):
+                archive.write(path, str(index))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -887,9 +915,7 @@ def main() -> None:
             )
         ]
 
-        package.write_to_file(
-            str(output_path)
-        )
+        write_package_scoped(package, output_path)
 
         verification = (
             verify_package(

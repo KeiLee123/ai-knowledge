@@ -4,6 +4,34 @@ Status: DESIGN
 Owner: Jason OS Knowledge Brain
 Target: Anki card generation with source provenance and optional original-page images
 
+## 2026-11-29 — Isolated import evidence and export cleanup fix (Draft)
+
+Issue #60: on staging baseline `7153294c12e9bf0ac26a9c6b6909e549a5c31240`,
+the owner accepted the five historical APP149 terminology/form-navigation card
+summaries as clear/useful candidates for isolated testing. Disposable local
+Anki core 26.9.4 collections accepted both a five-note synthetic fixture and
+the five source-backed candidates: first import, identical reimport, newer
+answer reimport and stale-package reimport. Counts stayed at five; note/card
+IDs, GUIDs, all 13 fields, existing scheduling rows and review-log hashes were
+checked. Options were IF_NEWER, with_scheduling=false, with_deck_configs=false.
+This is headless local backend evidence, not desktop Test Profile/browser UAT,
+personal collection acceptance, independent legal review or full USER_BETA.
+
+The trial reproduced four intermediate SQLite files left by genanki 0.13.1
+`Package.write_to_file`. Those recognized disposable files were cleaned up.
+This Draft fix only gives the existing exporter ownership of that database's
+lifetime via `TemporaryDirectory`, reusing genanki `write_to_db` and the same
+legacy archive members/GUID/model/field contracts. Existing verification and
+partial-output cleanup remain. Synthetic regressions cover success with media,
+database-write failure and archive-write failure. No dependency, generator,
+M11B preview schema, source registry, Frozen, VPS or personal Anki change.
+
+No reviewed real-data package or test collection is retained from the trial.
+Anki core dependencies were installed only in a separate local acceptance
+environment, not this project's requirements or CI. Exact PR head/CI and
+post-fix local trial evidence belong in the Draft PR handoff. No merge or
+deployment is implied; next gate is exact-head review and CI.
+
 ## 1. Product decision
 
 Jason OS will not attempt to make image/diagram understanding a mandatory ingestion dependency.

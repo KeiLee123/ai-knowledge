@@ -237,6 +237,12 @@ jobs:
           set -euo pipefail
           python test_m11_automated_quality_probe_v1.py
 
+      - name: Anki exporter temporary database cleanup regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python test_export_anki_package_v1.py
+
       - name: M11B source-grounded historical TEST-only Anki preview offline contract
         shell: bash
         run: |
