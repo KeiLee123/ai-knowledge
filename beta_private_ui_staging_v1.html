@@ -71,6 +71,8 @@
     .note { margin:0 0 13px; font-size:13px; line-height:1.75; color:var(--mute) }
     .feedback { display:none }
     .feedback.show { display:block }
+    .test-confirm { display:flex; align-items:flex-start; gap:9px; line-height:1.6 }
+    .test-confirm input { width:auto; margin-top:4px; flex:none }
     .outcome { color:var(--teal); font-size:13px; margin-top:10px; white-space:pre-wrap }
     .connection { padding:13px 14px; border:1px solid var(--line); border-radius:10px;
       margin-bottom:18px; background:#f9fbfc }
@@ -144,6 +146,18 @@
           <h2>官方原文與版本</h2>
           <p class="note">查詢完成後，這裡會列出實際搜尋的文件及對應官方 PDF 連結。</p>
         </section>
+        <section class="panel" id="testPackPanel" hidden aria-labelledby="testPackTitle">
+          <div class="sectionlabel">歷史學習範例 · TEST ONLY</div>
+          <h2 id="testPackTitle">APP149（2010-12）五張測試卡</h2>
+          <p class="note">這是預先核對的術語／表格位置範例，不是針對本次問題生成的答案。只供隔離 Anki Test Profile；現行法律適用性未核實。</p>
+          <div id="testPackContents"></div>
+          <label class="test-confirm">
+            <input id="testProfileOnly" type="checkbox">
+            <span>我會先關閉個人 Anki，再使用隔離 Test Profile；不匯入個人 Collection 或同步 AnkiWeb。</span>
+          </label>
+          <button class="btn secondary" id="testPackDownload" type="button" disabled>下載五張歷史測試卡（.apkg）</button>
+          <div class="outcome" id="testPackStatus" role="status" aria-live="polite"></div>
+        </section>
         <section class="panel">
           <div class="sectionlabel">Beta 安全範圍</div>
           <h2>Evidence first</h2>
@@ -197,7 +211,7 @@
       return node;
     }
 
-    async function postJSON(path, data) {
+    async function postResponse(path, data) {
       var token = document.getElementById("token").value.trim();
       if (!token) {
         document.getElementById("connectionSettings").open = true;
@@ -210,12 +224,89 @@
         headers: { "Content-Type": "application/json", "X-Jason-OS-Beta-Token": token },
         body: JSON.stringify(data)
       });
-      var payload = await response.json();
       if (!response.ok) {
+        var payload = await response.json();
         if (response.status === 401) throw new Error("Token 不正確；請重新輸入。");
         throw new Error("操作未完成：" + (payload.error || "請檢查 Staging 服務。"));
       }
-      return payload;
+      return response;
+    }
+
+    async function postJSON(path, data) {
+      return (await postResponse(path, data)).json();
+    }
+
+    function clearTestPack() {
+      document.getElementById("testPackPanel").hidden = true;
+      document.getElementById("testPackContents").replaceChildren();
+      document.getElementById("testProfileOnly").checked = false;
+      document.getElementById("testProfileOnly").disabled = false;
+      document.getElementById("testProfileOnly").onchange = null;
+      document.getElementById("testPackDownload").disabled = true;
+      document.getElementById("testPackDownload").onclick = null;
+      document.getElementById("testPackStatus").textContent = "";
+    }
+
+    async function showTestPack(data) {
+      // A sample pack never answers a currentness refusal. APP145-only queries
+      // do not receive an unrelated APP149 pack. All checks repeat server-side.
+      if (data.status !== "EVIDENCE_ONLY_REVIEW_REQUIRED" ||
+          !data.evidence.some(function(ev) { return ev.source_id === "BD_PNAP_APP149"; })) return;
+      var rid = data.request_id;
+      try {
+        var pack = await postJSON("/api/test-pack", { request_id: rid });
+        if (!lastRequest || lastRequest.request_id !== rid || !pack.enabled) return;
+        var contents = document.getElementById("testPackContents");
+        var list = element("ul", "small");
+        pack.cards.forEach(function(card) {
+          var row = element("li", "", card.id + " · " + card.summary + " · ");
+          var link = element("a", "", "PDF 第 " + card.page + " 頁");
+          link.href = pack.source_url + "#page=" + card.page;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          row.appendChild(link);
+          list.appendChild(row);
+        });
+        contents.replaceChildren(list, element("p", "mono", "卡包 SHA256：" + pack.sha256));
+        document.getElementById("testPackPanel").hidden = false;
+        var confirmation = document.getElementById("testProfileOnly");
+        var button = document.getElementById("testPackDownload");
+        var state = document.getElementById("testPackStatus");
+        confirmation.onchange = function() { button.disabled = !confirmation.checked; };
+        button.onclick = async function() {
+          if (!confirmation.checked || !lastRequest || lastRequest.request_id !== rid) return;
+          button.disabled = true;
+          confirmation.disabled = true;
+          state.textContent = "正在核對歷史來源及測試卡包…";
+          try {
+            var response = await postResponse("/api/test-pack/download", {
+              request_id: rid, pack_id: pack.pack_id, test_profile_only: true
+            });
+            var blob = await response.blob();
+            if (!lastRequest || lastRequest.request_id !== rid) return;
+            var url = URL.createObjectURL(blob);
+            var link = element("a");
+            link.href = url;
+            link.download = pack.filename;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+            state.textContent = "已送出下載；尚未匯入 Anki。請確認已開啟隔離 Test Profile，並保持學習進度及牌組預設匯入關閉。";
+          } catch(err) {
+            if (lastRequest && lastRequest.request_id === rid) state.textContent = "未完成下載：" + err.message;
+          } finally {
+            if (lastRequest && lastRequest.request_id === rid) {
+              confirmation.disabled = false;
+              button.disabled = !confirmation.checked;
+            }
+          }
+        };
+      } catch(err) {
+        if (!lastRequest || lastRequest.request_id !== rid) return;
+        document.getElementById("testPackPanel").hidden = false;
+        document.getElementById("testPackStatus").textContent = "測試卡包暫不可用：" + err.message;
+      }
     }
 
 
@@ -435,6 +526,7 @@
       lastRequest = { request_id: data.request_id, source: data.source.source_id };
       document.getElementById("feedbackPanel").classList.add("show");
       document.getElementById("feedbackStatus").textContent = "";
+      showTestPack(data);
     }
 
     document.querySelectorAll("#quickExamples [data-example]").forEach(function(button) {
@@ -451,6 +543,7 @@
       button.disabled = true;
       askState.textContent = "正在核對 Staging 來源…";
       lastRequest = null;
+      clearTestPack();
       document.getElementById("feedbackPanel").classList.remove("show");
       results.replaceChildren(element("div", "sectionlabel", "02 / 查詢結果"),
         element("p", "note", "正在核對來源身分與索引完整性…"));

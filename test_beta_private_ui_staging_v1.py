@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline security, UX and no-provider tests for the local Private Beta UI."""
 import http.client
+import hashlib
 import json
 import os
 import stat
@@ -369,6 +370,149 @@ def test_no_hidden_api_or_production_side_effects():
                    "UPDATE documents", "INSERT INTO",
                    "gdrive-bd-write:", "ai-knowledge-db-jiyckdrlappwgimwebnzxwmr"):
         assert unsafe not in code, unsafe
+
+
+def with_reviewed_test_pack(fn, enabled=True):
+    """Synthetic transport bytes only; no real source, model or Collection."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        package = root / "fixture.apkg"
+        content = b"PK-synthetic-pinned-transport-fixture"
+        package.write_bytes(content)
+        package.chmod(0o600)
+        original = root / "APP149.pdf"
+        original.write_bytes(b"synthetic-historical-source")
+        server = ui.build_server(0, token=TOKEN, pdf_dir=root,
+                                 feedback_path=root / "feedback.jsonl",
+                                 test_pack_path=package if enabled else None)
+        server.recent_requests["a" * 16] = {
+            "status": "EVIDENCE_ONLY_REVIEW_REQUIRED",
+            "evidence": {"S1": {"source_id": "BD_PNAP_APP149"}},
+        }
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        with patch.object(ui, "TEST_PACK_SHA256", hashlib.sha256(content).hexdigest()), \
+             patch.object(ui, "TEST_PACK_SOURCE_SHA256",
+                          hashlib.sha256(original.read_bytes()).hexdigest()):
+            thread.start()
+            try:
+                fn(server.server_address[1], server, package, original, content)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+        assert not (root / "feedback.jsonl").exists()
+
+
+def pack_download_body(**overrides):
+    return {"request_id": "a" * 16, "pack_id": ui.TEST_PACK_ID,
+            "test_profile_only": True, **overrides}
+
+
+def test_reviewed_pack_metadata_and_exact_download_bytes():
+    def run(port, server, package, original, content):
+        before = {p.name: p.read_bytes() for p in package.parent.iterdir()}
+        status, _, raw = http_request(port, "POST", "/api/test-pack", {"request_id": "a" * 16})
+        assert status == 200, raw
+        meta = json.loads(raw)
+        assert meta["enabled"] is True
+        assert meta["personal_collection_release_authorized"] is False
+        assert [c["id"] for c in meta["cards"]] == ["R01", "R02", "R03", "R04", "R05"]
+        assert [c["page"] for c in meta["cards"]] == [1, 1, 1, 4, 5]
+        assert str(package) not in raw.decode()
+        status, headers, raw = http_request(port, "POST", "/api/test-pack/download", pack_download_body())
+        assert status == 200 and raw == content
+        assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
+        assert headers["Content-Type"] == "application/octet-stream"
+        assert headers["Content-Disposition"] == 'attachment; filename="' + ui.TEST_PACK_FILENAME + '"'
+        assert "no-store" in headers["Cache-Control"]
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert before == {p.name: p.read_bytes() for p in package.parent.iterdir()}
+    with_reviewed_test_pack(run)
+
+
+def test_reviewed_pack_disabled_and_existing_service_default():
+    def run(port, server, *unused):
+        status, _, raw = http_request(port, "POST", "/api/test-pack", {"request_id": "a" * 16})
+        assert status == 200 and json.loads(raw) == {"enabled": False}
+        status, _, raw = http_request(port, "POST", "/api/test-pack/download", pack_download_body())
+        assert status == 400 and json.loads(raw)["error"] == "test_pack_disabled"
+    with_reviewed_test_pack(run, enabled=False)
+
+
+def test_reviewed_pack_auth_origin_host_and_no_get_download():
+    def run(port, server, *unused):
+        for path, body in (("/api/test-pack", {"request_id": "a" * 16}),
+                           ("/api/test-pack/download", pack_download_body())):
+            for args, expected in (({"token": "invalid"}, 401), ({"origin": False}, 403),
+                                   ({"host_override": "untrusted.invalid"}, 403)):
+                status, _, raw = http_request(port, "POST", path, body, **args)
+                assert status == expected, raw
+            assert http_request(port, "GET", path)[0] == 404
+    with_reviewed_test_pack(run)
+
+
+def test_reviewed_pack_rejects_untrusted_fields_requests_and_refusal():
+    def run(port, server, *unused):
+        for body in (pack_download_body(pack_id="../../other.apkg"),
+                     pack_download_body(test_profile_only=False),
+                     pack_download_body(test_profile_only="true"),
+                     pack_download_body(path="/private/arbitrary"),
+                     pack_download_body(request_id="b" * 16),
+                     pack_download_body(request_id=[])):
+            assert http_request(port, "POST", "/api/test-pack/download", body)[0] == 400
+        for changed in ({"status": "CURRENTNESS_UNVERIFIED_ABSTAIN"},
+                        {"evidence": {"S1": {"source_id": "BD_PNAP_APP145"}}}):
+            server.recent_requests["b" * 16] = {**server.recent_requests["a" * 16], **changed}
+            assert http_request(port, "POST", "/api/test-pack", {"request_id": "b" * 16})[0] == 400
+            assert http_request(port, "POST", "/api/test-pack/download",
+                                pack_download_body(request_id="b" * 16))[0] == 400
+    with_reviewed_test_pack(run)
+
+
+def test_reviewed_pack_tampering_missing_files_and_bounded_reads():
+    def run(port, server, package, original, content):
+        for target in (package, original):
+            good = target.read_bytes()
+            target.write_bytes(b"changed")
+            for path, body in (("/api/test-pack", {"request_id": "a" * 16}),
+                               ("/api/test-pack/download", pack_download_body())):
+                status, _, raw = http_request(port, "POST", path, body)
+                assert status == 400 and json.loads(raw)["error"] == "test_pack_checksum_mismatch"
+            target.unlink()
+            status, _, raw = http_request(port, "POST", "/api/test-pack/download", pack_download_body())
+            assert status == 503 and str(target) not in raw.decode()
+            target.write_bytes(good)
+            target.chmod(0o600)
+        package.write_bytes(b"x" * (1024 * 1024 + 1))
+        assert http_request(port, "POST", "/api/test-pack/download", pack_download_body())[0] == 400
+        server.test_pack_path = Path("relative.apkg")
+        assert http_request(port, "POST", "/api/test-pack/download", pack_download_body())[0] == 400
+    with_reviewed_test_pack(run)
+
+
+def test_reviewed_pack_private_file_and_symlink_guards():
+    if os.name != "posix":
+        print("POSIX file ownership/mode/symlink acceptance: NOT VERIFIED on this platform")
+        return
+    def run(port, server, package, original, content):
+        for target in (package, package.parent):
+            old = stat.S_IMODE(target.stat().st_mode)
+            target.chmod(0o755)
+            assert http_request(port, "POST", "/api/test-pack/download", pack_download_body())[0] == 400
+            target.chmod(old)
+        saved = package.with_suffix(".saved")
+        package.rename(saved)
+        package.symlink_to(saved)
+        assert http_request(port, "POST", "/api/test-pack/download", pack_download_body())[0] == 400
+        package.unlink()
+        saved.rename(package)
+        # A linked parent must fail as well, even if the target bytes match.
+        link = package.parent / "linked-parent"
+        link.symlink_to(package.parent, target_is_directory=True)
+        server.test_pack_path = link / package.name
+        assert http_request(port, "POST", "/api/test-pack/download", pack_download_body())[0] == 400
+        link.unlink()
+    with_reviewed_test_pack(run)
 
 
 def main():

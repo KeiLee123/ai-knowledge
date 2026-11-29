@@ -9,6 +9,7 @@ Feedback is the sole permitted local Staging write, append-only JSONL.
 
 import argparse
 import datetime
+import hashlib
 import hmac
 import json
 import math
@@ -33,9 +34,93 @@ MAX_REQUEST_BYTES = 4096
 MAX_FEEDBACK_CHARS = 1000
 FEEDBACK_TYPES = frozenset(("answer_wrong", "source_outdated", "card_idea", "other"))
 
+# Immutable INITIAL pack from the owner-accepted R01-R05 historical candidates,
+# exported with the existing exporter and imported in a disposable desktop
+# profile on 2026-11-29. This is NOT a personal-deck or current-law release.
+# No package is shipped, generated, discovered or enabled automatically.
+TEST_PACK_ID = "app149-2010-12-test-r01-r05-v1"
+TEST_PACK_FILENAME = "JasonOS-APP149-2010-12-TEST-ONLY.apkg"
+TEST_PACK_SHA256 = "58fca05ca11224c54edc7d85e593cca2bcb5af027cee9fd3416603ce72b78c2e"
+TEST_PACK_SOURCE_SHA256 = "a5b4d5a1af5f4a32b43973db33d95436f9390e8e2da77747ee666015077bb1a8"
+TEST_PACK_SOURCE_URL = (
+    "https://www.bd.gov.hk/doc/en/resources/codes-and-references/"
+    "practice-notes-and-circular-letters/pnap/APP/APP149.pdf")
+TEST_PACK_CARDS = (
+    ("R01", "AS = authorized signatory", 1),
+    ("R02", "PRC = prescribed registered contractor", 1),
+    ("R03", "BA = Building Authority", 1),
+    ("R04", "更換 AS 的通知表格：Appendix A（PNRC 72）", 4),
+    ("R05", "臨時 AS 提名表格：Appendix B（PNRC 72）", 5),
+)
+
 
 class UIRefused(ValueError):
     pass
+
+
+def read_pinned_test_file(path, expected_sha256, limit, private=False):
+    """Bounded read; hash the exact opened bytes returned to the caller."""
+    path = Path(path)
+    if (not path.is_absolute()
+            or any(p.is_symlink() for p in (path, *path.parents))):
+        raise UIRefused("test_pack_file_unsafe")
+    if private and os.name == "posix":
+        parent = path.parent.stat()
+        if (parent.st_uid != os.geteuid()
+                or stat.S_IMODE(parent.st_mode) & 0o077):
+            raise UIRefused("test_pack_directory_not_private")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not 0 < info.st_size <= limit):
+            raise UIRefused("test_pack_file_unsafe")
+        if private and os.name == "posix" and (
+                info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077):
+            raise UIRefused("test_pack_file_not_private")
+        content = handle.read(limit + 1)
+    if len(content) > limit or hashlib.sha256(content).hexdigest() != expected_sha256:
+        raise UIRefused("test_pack_checksum_mismatch")
+    return content
+
+
+def reviewed_test_pack(data, recent_requests, pack_path, pdf_dir, download=False):
+    """Serve one pre-reviewed static TEST pack, never convert a query/preview."""
+    fields = {"request_id", "pack_id", "test_profile_only"} if download else {"request_id"}
+    if not isinstance(data, dict) or set(data) != fields:
+        raise UIRefused("invalid_test_pack_fields")
+    rid = data["request_id"]
+    session = recent_requests.get(rid) if isinstance(rid, str) else None
+    if (not isinstance(session, dict)
+            or session.get("status") != "EVIDENCE_ONLY_REVIEW_REQUIRED"
+            or not any(ev.get("source_id") == "BD_PNAP_APP149"
+                       for ev in session.get("evidence", {}).values())):
+        raise UIRefused("test_pack_not_available_for_request")
+    if download and (data["pack_id"] != TEST_PACK_ID
+                     or data["test_profile_only"] is not True):
+        raise UIRefused("test_profile_confirmation_required")
+    if pack_path is None:
+        if download:
+            raise UIRefused("test_pack_disabled")
+        return {"enabled": False}
+    # Recheck BOTH artifacts on metadata and every download. Never infer source
+    # or package integrity from an earlier HTTP success or cached metadata.
+    read_pinned_test_file(Path(pdf_dir) / "APP149.pdf",
+                          TEST_PACK_SOURCE_SHA256, 1024 * 1024)
+    package = read_pinned_test_file(pack_path, TEST_PACK_SHA256,
+                                    1024 * 1024, private=True)
+    if download:
+        return package
+    return {
+        "enabled": True, "pack_id": TEST_PACK_ID,
+        "filename": TEST_PACK_FILENAME, "sha256": TEST_PACK_SHA256,
+        "source_edition": "APP149 (2010-12)",
+        "source_url": TEST_PACK_SOURCE_URL,
+        "test_profile_only": True, "personal_collection_release_authorized": False,
+        "cards": [{"id": rid, "summary": title, "page": page}
+                  for rid, title, page in TEST_PACK_CARDS],
+    }
 
 
 AUTO_SCOPE = "AUTO_APPROVED"
@@ -239,7 +324,7 @@ class PrivateBetaHandler(BaseHTTPRequestHandler):
         pass
 
     def respond(self, code, payload, content_type="application/json; charset=utf-8",
-                nonce=None):
+                nonce=None, attachment=None):
         body = (payload if isinstance(payload, bytes)
                 else json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         self.send_response(code)
@@ -249,6 +334,8 @@ class PrivateBetaHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
+        if attachment:
+            self.send_header("Content-Disposition", 'attachment; filename="' + attachment + '"')
         if nonce:
             policy = ("default-src 'none'; base-uri 'none'; form-action 'none'; "
                       "frame-ancestors 'none'; connect-src 'self'; "
@@ -304,7 +391,8 @@ class PrivateBetaHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed_host() or not self.allowed_origin():
             return self.respond(403, {"error": "local_origin_required"})
-        if self.path not in ("/api/ask", "/api/quote-preview", "/api/feedback"):
+        if self.path not in ("/api/ask", "/api/quote-preview", "/api/feedback",
+                             "/api/test-pack", "/api/test-pack/download"):
             return self.respond(404, {"error": "not_found"})
         if not self.authenticated():
             return self.respond(401, {"error": "session_token_required"})
@@ -332,6 +420,15 @@ class PrivateBetaHandler(BaseHTTPRequestHandler):
             if self.path == "/api/quote-preview":
                 return self.respond(200, preview_selected_quote(
                     data, self.server.recent_requests, self.server.pdf_dir))
+            if self.path in ("/api/test-pack", "/api/test-pack/download"):
+                download = self.path == "/api/test-pack/download"
+                result = reviewed_test_pack(
+                    data, self.server.recent_requests, self.server.test_pack_path,
+                    self.server.pdf_dir, download=download)
+                if download:
+                    return self.respond(200, result, "application/octet-stream",
+                                        attachment=TEST_PACK_FILENAME)
+                return self.respond(200, result)
             if set(data) != {"request_id", "source", "type", "comment"}:
                 raise UIRefused("invalid_feedback_fields")
             rid = data["request_id"]
@@ -364,7 +461,8 @@ class PrivateBetaHandler(BaseHTTPRequestHandler):
             return self.respond(503, {"error": "staging_backend_unavailable"})
 
 
-def build_server(port, token=None, feedback_path=FEEDBACK_PATH, pdf_dir=APPROVED_PDF_DIR):
+def build_server(port, token=None, feedback_path=FEEDBACK_PATH, pdf_dir=APPROVED_PDF_DIR,
+                 test_pack_path=None):
     if type(port) is not int or not 0 <= port <= 65535:
         raise UIRefused("invalid_port")
     server = HTTPServer((HOST, port), PrivateBetaHandler)
@@ -372,6 +470,7 @@ def build_server(port, token=None, feedback_path=FEEDBACK_PATH, pdf_dir=APPROVED
     server.recent_requests = {}
     server.feedback_path = feedback_path
     server.pdf_dir = pdf_dir
+    server.test_pack_path = test_pack_path
     return server
 
 
@@ -379,6 +478,8 @@ def main():
     parser = argparse.ArgumentParser(description="Local-only Private Beta Staging UI")
     parser.add_argument("--serve", action="store_true", help="explicit local-only start")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--test-pack", type=Path, default=None,
+                        help="explicit optional path to the pinned historical TEST-only pack")
     args = parser.parse_args()
     if not args.serve or not 1024 <= args.port <= 65535:
         parser.error("--serve and an unprivileged TCP port are required")
@@ -386,7 +487,7 @@ def main():
     qa.check_checkout()
     if not PAGE_PATH.is_file():
         raise SystemExit("PRIVATE_BETA_REFUSED: missing_ui_template")
-    server = build_server(args.port)
+    server = build_server(args.port, test_pack_path=args.test_pack)
     print("PRIVATE BETA — STAGING / LOCAL ONLY", flush=True)
     print("Open through SSH forwarding: http://127.0.0.1:" + str(args.port), flush=True)
     print("Session token (copy into browser, never share):", server.ui_token, flush=True)
