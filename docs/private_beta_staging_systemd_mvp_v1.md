@@ -1,6 +1,58 @@
 # Private Beta 8765 Staging persistent service — design v0.1
 
-**Status:** GitHub feature-branch candidate only. Not installed on VPS, not merged.
+## 2026-12-05 — Optional reviewed TEST pack startup (Draft, not deployed)
+
+The existing deployed service and PR #122 download module are separate gates.
+The 2026-11-30 bounded acceptance used clean staging `00331d7` with downloads
+disabled; Q09 usefulness was owner-confirmed on 2026-12-05. Current VPS runtime
+has not been rechecked for this change. The following startup wiring is a Draft
+proposal based on `00331d783a724bb799e64b307f2eb2cdc56ab3e9`, not activation.
+
+The existing root-private entrypoint now accepts the explicit boolean flag
+`--enable-reviewed-test-pack`. It uses only the fixed package location:
+
+```text
+/var/lib/jason-os/private-beta-staging/test-packs/JasonOS-APP149-2010-12-TEST-ONLY.apkg
+```
+
+No argument means the existing disabled startup. The committed systemd unit
+is unchanged and contains no opt-in flag. No environment-based activation,
+client/operator-supplied package path, regeneration or package provisioning.
+The flag is for the five historical R01-R05 candidates only, not personal-deck
+release, dynamic answers or current-law advice.
+
+Before binding or publishing a new session Token, opt-in startup reuses PR #122
+`read_pinned_test_file` for the approved APP149 PDF and immutable initial pack.
+Existing approved SHA pins, 1 MiB read limits, linked-path rejection and POSIX
+private file/parent checks apply. Pack directory0700 and file0600 are required.
+Missing/changed/unsafe artifacts refuse startup; existing Token is untouched.
+Port conflicts also occur before Token publication. The HTTP handlers retain
+their own checks on every metadata/download; startup verification is additional.
+The Token remains root-private and is never printed by this entrypoint.
+
+The immutable initial package remains57,562bytes, SHA256
+`58fca05ca11224c54edc7d85e593cca2bcb5af027cee9fd3416603ce72b78c2e`.
+The package, PDFs, manifest and registry are not included or modified here.
+Reuse the existing exporter and source-backed card review; do not regenerate
+the package or convert M11B's non-exportable preview to bypass release guards.
+
+Tests extend the existing offline systemd suite with default-off/no-output,
+both-artifact-before-bind, bad/missing-artifact/no-Token-rotation, port-conflict
+and arbitrary-path-flag rejection cases. Fixtures use synthetic hashes/bytes,
+fake Token and fake server only. Real file-mode guards remain covered by the
+existing UI/launcher Linux tests. Windows mock coverage is not POSIX proof.
+
+Next gate: fixed-head review/CI, then a separately approved operational proposal
+for private artifact provisioning, reviewed startup arguments and one controlled
+service restart. No installed unit/drop-in changes, merge, deployment, restart,
+real Token access, Feedback write or Anki operation are part of this Draft.
+Default-off rollback is the unchanged no-flag startup; any operational rollback
+also requires its explicit maintenance scope. #58/#60 stay open until actual
+VPS Browser-to-download-to-isolated-Test-Profile acceptance is recorded.
+
+## Historical original MVP design
+
+**Original design status:** GitHub feature-branch candidate only. Not installed on VPS, not merged.
 **Base:** GitHub `staging` at `002a62d6d2ee12ed965eb0c14e866d3129fe34c9`.
 **Scope:** Existing Knowledge Brain Private Beta on `127.0.0.1:8765` only. No Production, Frozen Retrieval, DB schema, new internet ingress, model egress or external proxy.
 

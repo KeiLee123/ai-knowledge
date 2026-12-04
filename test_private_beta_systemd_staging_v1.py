@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Offline contracts for private, root-owned, loopback-only Beta systemd MVP."""
+import contextlib
+import hashlib
+import io
 import os
 import stat
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import private_beta_systemd_staging_v1 as service
 
@@ -125,6 +128,116 @@ def test_existing_ui_entrypoint_and_checkout_guard_unmodified():
     assert service.ui.HOST == "127.0.0.1"
     assert service.ui.DEFAULT_PORT == 8765
     assert service.STATE_ROOT == Path("/var/lib/jason-os/private-beta-staging")
+
+
+@contextlib.contextmanager
+def pack_startup_fixture():
+    """Synthetic transport files; no live root paths, Token, DB or socket."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        packs = root / "test-packs"
+        packs.mkdir(mode=0o700)
+        package = packs / service.ui.TEST_PACK_FILENAME
+        package.write_bytes(b"synthetic-reviewed-package")
+        package.chmod(0o600)
+        pdf = root / "APP149.pdf"
+        pdf.write_bytes(b"synthetic-approved-original")
+        server = Mock(ui_token=FAKE_TOKEN_1)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        stdout, stderr = io.StringIO(), io.StringIO()
+        # Mock only launcher identity; keep ui.os ownership checks on the real
+        # fixture owner (Linux CI is not root) and avoid changing global umask.
+        with patch.object(service, "os", Mock(wraps=os, geteuid=Mock(return_value=0),
+                                             umask=Mock())), \
+             patch.object(service.ui.qa, "check_checkout"), \
+             patch.object(service, "require_private_directory"), \
+             patch.object(service, "require_private_originals"), \
+             patch.object(service, "TEST_PACK_FILE", package), \
+             patch.object(service.ui, "APPROVED_PDF_DIR", root), \
+             patch.object(service.ui, "TEST_PACK_SHA256", hashlib.sha256(package.read_bytes()).hexdigest()), \
+             patch.object(service.ui, "TEST_PACK_SOURCE_SHA256", hashlib.sha256(pdf.read_bytes()).hexdigest()), \
+             patch.object(service.ui, "build_server", return_value=server) as build, \
+             patch.object(service, "publish_token") as publish, \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            yield package, pdf, server, build, publish, stdout, stderr
+
+
+def test_pack_optin_default_remains_disabled_and_silent():
+    assert service.TEST_PACK_FILE == (service.STATE_ROOT / "test-packs" /
+                                      service.ui.TEST_PACK_FILENAME)
+    with pack_startup_fixture() as (package, pdf, server, build, publish, out, err):
+        # Default startup must not even require a package to be provisioned.
+        package.unlink()
+        with patch.object(service.ui, "read_pinned_test_file") as reader:
+            service.main([])
+            reader.assert_not_called()
+        assert "test_pack_path" not in build.call_args.kwargs
+        publish.assert_called_once_with(FAKE_TOKEN_1)
+        server.server_close.assert_called_once()
+        assert out.getvalue() == err.getvalue() == ""
+    assert "--enable-reviewed-test-pack" not in UNIT.read_text(encoding="utf-8")
+
+
+def test_pack_optin_validates_both_artifacts_before_bind_and_token():
+    with pack_startup_fixture() as (package, pdf, server, build, publish, out, err):
+        calls = []
+        original_reader = service.ui.read_pinned_test_file
+        def read(*args, **kwargs):
+            calls.append(args[0])
+            return original_reader(*args, **kwargs)
+        def bind(*args, **kwargs):
+            assert calls == [pdf, package]
+            assert kwargs["test_pack_path"] == package
+            publish.assert_not_called()
+            return server
+        build.side_effect = bind
+        with patch.object(service.ui, "read_pinned_test_file", side_effect=read):
+            service.main(["--enable-reviewed-test-pack"])
+        publish.assert_called_once_with(FAKE_TOKEN_1)
+        server.server_close.assert_called_once()
+        assert out.getvalue() == err.getvalue() == ""
+
+
+def test_pack_optin_bad_artifacts_do_not_bind_or_rotate_token():
+    for changed, missing in (("package", False), ("source", False),
+                             ("package", True), ("source", True)):
+        with pack_startup_fixture() as (package, pdf, server, build, publish, out, err):
+            target = package if changed == "package" else pdf
+            if missing:
+                target.unlink()
+            else:
+                target.write_bytes(b"changed-not-reviewed")
+            must_refuse(lambda: service.main(["--enable-reviewed-test-pack"]),
+                        "reviewed_test_pack_preflight_refused")
+            build.assert_not_called()
+            publish.assert_not_called()
+            assert out.getvalue() == err.getvalue() == ""
+
+
+def test_pack_optin_port_conflict_preserves_existing_token():
+    with pack_startup_fixture() as (package, pdf, server, build, publish, out, err):
+        build.side_effect = OSError("synthetic_port_conflict")
+        try:
+            service.main(["--enable-reviewed-test-pack"])
+        except OSError as exc:
+            assert str(exc) == "synthetic_port_conflict"
+        else:
+            raise AssertionError("port conflict was hidden")
+        publish.assert_not_called()
+        assert out.getvalue() == err.getvalue() == ""
+
+
+def test_pack_optin_rejects_foreground_path_flag_before_startup():
+    with pack_startup_fixture() as (package, pdf, server, build, publish, out, err):
+        try:
+            service.main(["--test-pack", "/not-a-real-package.apkg"])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("arbitrary package path accepted")
+        build.assert_not_called()
+        publish.assert_not_called()
+        assert FAKE_TOKEN_1 not in out.getvalue() + err.getvalue()
 
 
 def main():
