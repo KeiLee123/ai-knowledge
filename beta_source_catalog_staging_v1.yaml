@@ -1,0 +1,95 @@
+schema_version: beta-source-catalog-staging-v1
+environment: staging
+production_write: false
+
+defaults:
+  jurisdiction: HK
+  language: en
+  db_container: jason-os-knowledge-db-staging
+  db_writer_role: ai_knowledge_writer_staging
+
+# Multi-agency Staging Private Beta source allowlist.
+# Authorities, domains, document_types, and topics are validated against
+# taxonomy.yaml so future FSD / DSD / LandsD / LabD / HKeL sources can be
+# onboarded by adding entries here without changing UI or retrieval code.
+#
+# Two-key activation model:
+#   1. A source must be allowlisted and enabled in this Git-tracked catalog.
+#   2. A verified Staging runtime state record must exist under
+#      /var/lib/jason-os/private-beta-staging/sources/<source_id>.json
+#      (written only after guarded Staging ingestion and DB verification).
+sources:
+  BD_COP_FS_2011_2024:
+    enabled: true
+    authority_code: BD
+    domain: fire-safety
+    topic: fire-safety-code-2011
+    document_type: code-of-practice
+    title: "Code of Practice for Fire Safety in Buildings 2011 (2024 Edition)"
+    edition_label: "FS Code 2011 (2024 Ed.)"
+    official_url: "https://www.bd.gov.hk/doc/en/resources/codes-and-references/code-and-design-manuals/fs_code2011.pdf"
+    allowed_hosts:
+      - www.bd.gov.hk
+    pdf_filename: "BD_COP_FS_2011_2024.pdf"
+    language: en
+    applicability_warning: "此為屋宇署 2011 年消防安全守則（2024 年版）快照；須自行核對官方最新修訂及個別建築物適用條款。"
+
+  BD_COP_MOE_1996:
+    enabled: true
+    authority_code: BD
+    domain: fire-safety
+    topic: means-of-escape-1996
+    document_type: code-of-practice
+    title: "Code of Practice for the Provision of Means of Escape in Case of Fire 1996"
+    edition_label: "MOE 1996 (Historical / Cap. 572)"
+    official_url: "https://www.bd.gov.hk/doc/en/resources/codes-and-references/code-and-design-manuals/MOE1996_e.pdf"
+    allowed_hosts:
+      - www.bd.gov.hk
+    pdf_filename: "BD_COP_MOE_1996.pdf"
+    language: en
+    applicability_warning: "歷史守則（MOE 1996）：主要用於舊樓／第 572 章歷史比對，新建樓宇及現行要求請另行核對 FS Code 2011 及屋宇署最新規定。"
+
+  BD_COP_MBIS_MWIS_2023:
+    enabled: true
+    authority_code: BD
+    domain: maintenance-repair
+    topic: mbis-mwis-code-of-practice
+    document_type: code-of-practice
+    title: "Code of Practice for the Mandatory Building Inspection Scheme and the Mandatory Window Inspection Scheme 2012 (2023 Edition)"
+    edition_label: "MBIS / MWIS CoP 2012 (2023 Ed.)"
+    official_url: "https://www.bd.gov.hk/doc/en/resources/codes-and-references/code-and-design-manuals/CoP_MBIS_MWISe.pdf"
+    allowed_hosts:
+      - www.bd.gov.hk
+    pdf_filename: "BD_COP_MBIS_MWIS_2023.pdf"
+    language: en
+    applicability_warning: "此為強制驗樓／驗窗守則（2023 年版）快照；提交表格、資格及最新通告請核對屋宇署最新公布。"
+
+  BD_CL_MWIS_2025:
+    enabled: true
+    authority_code: BD
+    domain: maintenance-repair
+    topic: mwis-notification-certificate-2025
+    document_type: circular
+    title: "Circular Letter (15 May 2025) — MWIS Submission of Notification and Certificate"
+    edition_label: "Circular Letter (15 May 2025)"
+    official_url: "https://www.bd.gov.hk/doc/en/resources/codes-and-references/practice-notes-and-circular-letters/circular/2025/CL_MWISSNC2025e.pdf"
+    allowed_hosts:
+      - www.bd.gov.hk
+    pdf_filename: "BD_CL_MWIS_2025.pdf"
+    language: en
+    applicability_warning: "此為 2025 年 5 月 15 日屋宇署通函快照；請核對其後是否有補充或取代通函。"
+
+  BD_CL_FS_REPAIR_2026:
+    enabled: true
+    authority_code: BD
+    domain: fire-safety
+    topic: fire-safety-building-repair-2026
+    document_type: circular
+    title: "Circular Letter (16 March 2026) — Fire Safety Precautionary Measures During Large Scale Building Repair Works"
+    edition_label: "Circular Letter (16 Mar 2026)"
+    official_url: "https://www.bd.gov.hk/doc/en/resources/codes-and-references/practice-notes-and-circular-letters/circular/2026/CL_FSPMMBRW2026e.pdf"
+    allowed_hosts:
+      - www.bd.gov.hk
+    pdf_filename: "BD_CL_FS_REPAIR_2026.pdf"
+    language: en
+    applicability_warning: "此為 2026 年 3 月 16 日屋宇署通函快照；大型維修工程消防安全規定須一併核對消防處及屋宇署最新指引。"

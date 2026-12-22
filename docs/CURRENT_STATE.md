@@ -1,5 +1,22 @@
 # Knowledge Brain — Current State
 
+## 2026-12-22 — Multi-agency Staging Beta catalog, BD Batch 1 & KB-36 backup (Draft; not deployed)
+
+Base staging SHA: `27ba421645ff52bcbc28522c2876392b32a37706` (includes merged PR #123;
+read-only `jason-demo` Staging preflight confirmed active `127.0.0.1:8765` UI, healthy
+`jason-os-knowledge-db-staging` with `ai_knowledge_writer_staging`, and 80 GB free disk).
+This Draft feature adds a `taxonomy.yaml`-validated multi-agency Staging source catalog
+(`beta_source_catalog_staging_v1.yaml` / `.py`) with 5 owner-approved Batch 1 BD sources
+(`BD_COP_FS_2011_2024`, `BD_COP_MOE_1996`, `BD_COP_MBIS_MWIS_2023`, `BD_CL_MWIS_2025`,
+`BD_CL_FS_REPAIR_2026`), upgrades Private Beta QA/citation/KB-02/UI to dynamic source +
+department (`AUTHORITY:<CODE>`) discovery under a two-key activation boundary (Git catalog
++ verified Staging runtime state JSON), adds a guarded Staging-only ingestion/rollback CLI
+(`ingest_beta_catalog_source_staging_v1.py`) reusing Document v2 and `ai_knowledge_writer_staging`,
+and adds KB-36 Staging DB backup (`ops/backup_staging_db_v1.sh`). No changes to `main`,
+Frozen Retrieval v1.3, Frozen M8/M9, Production DB, Drive `Current`, or personal Anki.
+Not yet merged, deployed, or ingested on `jason-demo`; live Batch 1 PDF ingestion and
+real browser Q&A acceptance remain open after owner review.
+
 ## 2026-11-22 — HKeL duplicate-reference guard (feature; CI pending)
 
 PR119 merged to staging `bdac522211cbbca970eee0d174446191d69e9e4f`;
