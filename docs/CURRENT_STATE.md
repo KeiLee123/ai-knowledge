@@ -1,6 +1,22 @@
 # Knowledge Brain — Current State
 
-## 2026-12-22 — Multi-agency Staging Beta catalog, BD Batch 1 & KB-36 backup (Draft; not deployed)
+## 2026-12-22 — Controlled local OCR opt-in for scanned Beta catalog PDFs (Draft; not deployed)
+
+Base staging SHA: `c041df12f03c63f90dbc1a18842628e2e1cab470` (merged PR #124; post-merge CI
+`51157092253` passed). Owner-executed Staging operations on `jason-demo` completed verified
+KB-36 backup (`81425c3f...`) and live Staging ingestion of 4 native-text Batch 1 BD PDFs
+(`BD_CL_MWIS_2025`, `BD_CL_FS_REPAIR_2026`, `BD_COP_MBIS_MWIS_2023` 121p/155 chunks,
+`BD_COP_FS_2011_2024` 246p/414 chunks; all `integrity_ok=true`). The fifth source
+`BD_COP_MOE_1996` (`MOE1996_e.pdf`) was safely refused as a scanned PDF with zero native text.
+This Draft feature adds explicit double-opt-in local Tesseract OCR (`ocr_allowed: true` in
+`beta_source_catalog_staging_v1.yaml` for `BD_COP_MOE_1996` only + `--enable-ocr` CLI flag)
+reusing `augment_ocr_v2.py`, propagates honest `ocr_text`/`fused_text` provenance into DB/UI,
+and refuses native-PDF literal quote matching (`ocr_quote_requires_visual_pdf_review`) so
+scanned OCR text is never misrepresented as native PDF text. No changes to `main`, Frozen v1.3,
+M8/M9, Production DB, Drive `Current`, or Anki. Live `MOE1996_e.pdf` OCR ingestion and browser
+UAT remain `NOT_VERIFIED` until reviewed, merged to `staging`, and run on `jason-demo`.
+
+## 2026-12-22 — Multi-agency Staging Beta catalog, BD Batch 1 & KB-36 backup (merged PR #124)
 
 Base staging SHA: `27ba421645ff52bcbc28522c2876392b32a37706` (includes merged PR #123;
 read-only `jason-demo` Staging preflight confirmed active `127.0.0.1:8765` UI, healthy

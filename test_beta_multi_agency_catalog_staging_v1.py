@@ -482,6 +482,149 @@ def test_catalog_ingestion_cli_batched_extraction_sql_guards_and_rollback():
         assert not Path(installed["state_path"]).exists()
 
 
+def test_controlled_ocr_opt_in_provenance_and_honest_citation_refusal():
+    loaded = catalog.load_catalog()
+    moe = loaded["sources"][MOE_ID]
+    fs = loaded["sources"]["BD_COP_FS_2011_2024"]
+    assert moe["ocr_allowed"] is True
+    assert moe["ocr_languages"] == "eng"
+    assert fs["ocr_allowed"] is False
+
+    # Non-OCR catalog source must refuse enable_ocr even in plan mode.
+    try:
+        ingest.build_plan("BD_COP_FS_2011_2024", fs, enable_ocr=True)
+    except ingest.CatalogIngestRefused as exc:
+        assert str(exc) == "ocr_not_allowed_for_catalog_source"
+    else:
+        raise AssertionError("Non-OCR catalog source accepted enable_ocr")
+
+    # Integrity SQL includes ocr_text/fused_text ONLY when allow_ocr=True.
+    sql_no_ocr = catalog.build_catalog_integrity_sql("a" * 64, allow_ocr=False)
+    sql_with_ocr = catalog.build_catalog_integrity_sql("a" * 64, allow_ocr=True)
+    assert "ocr_text" not in sql_no_ocr
+    assert "ocr_text" in sql_with_ocr and "fused_text" in sql_with_ocr
+
+    # Default validated_evidence still refuses ocr_text; allow_ocr_text=True accepts it.
+    ocr_row = {
+        "chunk_id": 901,
+        "page_start": 2,
+        "page_end": 2,
+        "evidence_origin": "ocr_text",
+        "evidence_tier": "primary",
+        "retrieval_role": "text-primary",
+        "cosine_distance": 0.14,
+        "content": MOE_QUOTE,
+    }
+    try:
+        qa.validated_evidence([ocr_row], allow_structured_table=True, allow_ocr_text=False)
+    except qa.BetaRefused:
+        pass
+    else:
+        raise AssertionError("ocr_text accepted without allow_ocr_text=True")
+    ok_rows = qa.validated_evidence([ocr_row], allow_structured_table=True, allow_ocr_text=True)
+    assert ok_rows[0]["evidence_origin"] == "ocr_text"
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        pdf_path = root / "scanned_moe.pdf"
+        _, sha = make_synthetic_pdf(pdf_path, ["", ""])
+
+        # Mock local augment_ocr_v2 to simulate recovering OCR text from scanned pages.
+        def fake_augment(manifest, _pdf, *, languages, dpi, tessdata):
+            out = json.loads(json.dumps(manifest))
+            for unit in out["units"]:
+                unit["ocr"] = {
+                    "eligible": True,
+                    "performed": True,
+                    "engine": "tesseract",
+                    "engine_version": "tesseract 5.3.4",
+                    "languages": [languages],
+                    "dpi": dpi,
+                    "mode": "full-page",
+                    "status": "text_recovered",
+                    "text": f"Scanned page {unit['page_number']}: {MOE_QUOTE}",
+                    "text_chars": len(MOE_QUOTE) + 20,
+                    "error": None,
+                }
+            return out
+
+        with patch.object(ingest.ocr_stage, "validate_languages", return_value=["eng"]), \
+             patch.object(ingest.ocr_stage, "tesseract_version", return_value="tesseract 5.3.4"), \
+             patch.object(ingest.ocr_stage, "augment_manifest", side_effect=fake_augment):
+            info, quality, payload = ingest.extract_and_chunk_pdf(
+                pdf_path, moe, enable_ocr=True, ocr_languages="eng", ocr_dpi=250
+            )
+        assert info["sha256"] == sha
+        assert quality["ocr_used"] is True
+        assert quality["ocr_recovered_pages"] == 2
+        assert quality["counts_by_origin"].get("ocr_text", 0) >= 2
+        assert quality["text_coverage_ratio"] == 1.0
+
+        vectors = [[0.0] * 384 for _ in payload["chunks"]]
+        sql = ingest.build_catalog_transaction_sql(
+            entry=moe,
+            defaults=loaded["defaults"],
+            info=info,
+            quality=quality,
+            payload=payload,
+            vectors=vectors,
+        )
+        assert inspect_transaction_sql(sql, len(payload["chunks"]))["transaction_contract_ok"]
+        assert '"ocr_used":true' in sql
+
+        state_dir = root / "sources"
+        pdf_dir = root / "approved-pdfs"
+        ingest.install_verified_artifacts(
+            entry=moe,
+            pdf_path=pdf_path,
+            info=info,
+            quality=quality,
+            integrity={"document_id": 88, "chunk_count": quality["chunk_count"]},
+            pdf_dir=pdf_dir,
+            state_dir=state_dir,
+        )
+        with patch.object(catalog, "STATE_DIR", state_dir):
+            resolved = qa.approved_source(MOE_ID)
+            assert resolved["ocr_used"] is True
+
+            # Honest citation guard: never misrepresent OCR text as native PDF text match.
+            packet = {
+                "environment": "staging",
+                "read_only": True,
+                "production_write": False,
+                "guard_ok": True,
+                "source": dict(resolved),
+                "evidence": [
+                    {
+                        "id": "S1",
+                        "chunk_id": 901,
+                        "page": 1,
+                        "evidence_origin": "ocr_text",
+                        "content": MOE_QUOTE,
+                        "source_url": resolved["official_url"] + "#page=1",
+                    }
+                ],
+            }
+            try:
+                cite.verify_quote(packet, resolved, "S1", MOE_QUOTE, pdf_path)
+            except cite.CitationRefused as exc:
+                assert str(exc) == "ocr_quote_requires_visual_pdf_review"
+            else:
+                raise AssertionError("OCR chunk passed native PDF quote match")
+
+            # Non-OCR catalog entry must reject state with ocr_used=True.
+            fs_state = write_valid_state(state_dir, fs, "c" * 64)
+            fs_data = json.loads(fs_state.read_text(encoding="utf-8"))
+            fs_data["ocr_used"] = True
+            fs_state.write_text(json.dumps(fs_data), encoding="utf-8")
+            try:
+                catalog.resolve_verified_catalog_source("BD_COP_FS_2011_2024")
+            except catalog.CatalogRefused as exc:
+                assert str(exc) == "state_ocr_not_allowed_by_catalog"
+            else:
+                raise AssertionError("Non-OCR source accepted ocr_used state")
+
+
 def test_backup_staging_db_script_guards():
     script = Path(__file__).resolve().parent / "ops" / "backup_staging_db_v1.sh"
     assert script.is_file()

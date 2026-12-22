@@ -42,6 +42,7 @@ TOPIC_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 PDF_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+OCR_LANG_RE = re.compile(r"^[a-z_]{2,16}(?:\+[a-z_]{2,16})*$")
 
 AUTHORITY_ZH_LABELS = {
     "BD": "屋宇署",
@@ -204,6 +205,15 @@ def validate_catalog_entry(source_id, entry, taxonomy):
     url = validate_official_pdf_url(entry.get("official_url"), allowed_hosts)
     pdf_filename = validate_pdf_filename(entry.get("pdf_filename"))
 
+    ocr_allowed = entry.get("ocr_allowed", False)
+    _require(isinstance(ocr_allowed, bool), "invalid_ocr_allowed_flag")
+    ocr_languages = entry.get("ocr_languages", "eng")
+    _require(
+        isinstance(ocr_languages, str)
+        and OCR_LANG_RE.fullmatch(ocr_languages) is not None,
+        "invalid_ocr_languages",
+    )
+
     return {
         "source_id": source_id,
         "enabled": entry["enabled"],
@@ -218,6 +228,8 @@ def validate_catalog_entry(source_id, entry, taxonomy):
         "allowed_hosts": list(allowed_hosts),
         "pdf_filename": pdf_filename,
         "language": language,
+        "ocr_allowed": ocr_allowed,
+        "ocr_languages": ocr_languages,
         "applicability_warning": warning.strip(),
         "canonical_source": f"StagingCatalog/{authority_code}/{pdf_filename}",
     }
@@ -374,6 +386,10 @@ def resolve_verified_catalog_source(
         state.get("canonical_source") == entry["canonical_source"],
         "state_canonical_source_mismatch",
     )
+    ocr_used = state.get("ocr_used", False)
+    _require(isinstance(ocr_used, bool), "state_ocr_used_invalid")
+    if ocr_used:
+        _require(entry.get("ocr_allowed") is True, "state_ocr_not_allowed_by_catalog")
     return {
         "source_id": source_id,
         "title": entry["title"],
@@ -392,6 +408,7 @@ def resolve_verified_catalog_source(
         "applicability_warning": entry["applicability_warning"],
         "checksum": state["sha256"],
         "page_count": state["page_count"],
+        "ocr_used": ocr_used,
         "approved_baseline": True,
         "catalog_managed": True,
         "revision_date": "NOT_VERIFIED",
@@ -429,10 +446,15 @@ def list_active_catalog_sources(
     return active
 
 
-def build_catalog_integrity_sql(checksum):
+def build_catalog_integrity_sql(checksum, *, allow_ocr=False):
     _require(
         isinstance(checksum, str) and SHA256_RE.fullmatch(checksum) is not None,
         "invalid_checksum",
+    )
+    allowed_origins_sql = (
+        "('native_text', 'structured_table', 'ocr_text', 'fused_text')"
+        if allow_ocr
+        else "('native_text', 'structured_table')"
     )
     return f"""
 SELECT json_build_object(
@@ -502,7 +524,7 @@ SELECT json_build_object(
         JOIN documents d
           ON d.id = c.document_id
         WHERE d.checksum_sha256 = '{checksum}'
-          AND c.metadata->>'evidence_origin' IN ('native_text', 'structured_table')
+          AND c.metadata->>'evidence_origin' IN {allowed_origins_sql}
     ),
     'text_primary_chunks', (
         SELECT COUNT(*)
