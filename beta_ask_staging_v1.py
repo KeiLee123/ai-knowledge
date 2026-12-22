@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import beta_source_catalog_staging_v1 as catalog
 from ingest_canonical_staging_v1 import load_expected_baseline, load_registry
 from run_multimodal_canary_v2 import STAGING_DB_CONTAINER, verify_runtime
 from validate_canonical_text_staging_milestone_v1 import (
@@ -35,6 +36,26 @@ ROOT = Path("/opt/ai-knowledge-staging")
 STATE_ROOT = Path("/var/lib/jason-os/source-monitor-staging")
 REGISTRY = ROOT / "source_registry_v1.yaml"
 ALLOWED = ("BD_PNAP_APP145", "BD_PNAP_APP149")
+LEGACY_SOURCE_DESCRIPTORS = (
+    {
+        "source_id": "BD_PNAP_APP145",
+        "authority_code": "BD",
+        "authority_label": "BD · 屋宇署 (Buildings Department)",
+        "edition_label": "PNAP APP-145",
+        "title": "BD APP145",
+        "pdf_filename": "APP145.pdf",
+        "catalog_managed": False,
+    },
+    {
+        "source_id": "BD_PNAP_APP149",
+        "authority_code": "BD",
+        "authority_label": "BD · 屋宇署 (Buildings Department)",
+        "edition_label": "PNAP APP-149",
+        "title": "BD APP149",
+        "pdf_filename": "APP149.pdf",
+        "catalog_managed": False,
+    },
+)
 # Both approved Beta baselines currently contain eight native-text chunks.
 # Default to all eight so a lower-ranked critical clause is not omitted.
 DEFAULT_TOP_K = 8
@@ -76,47 +97,105 @@ def check_checkout(repo_root=ROOT):
     return guard
 
 
+def active_beta_sources_summary():
+    """Return ordered metadata for legacy baselines plus verified catalog sources."""
+    items = [dict(item) for item in LEGACY_SOURCE_DESCRIPTORS]
+    seen = {item["source_id"] for item in items}
+    try:
+        catalog_sources = catalog.list_active_catalog_sources()
+    except catalog.CatalogRefused as exc:
+        raise BetaRefused(str(exc)) from None
+    for src in catalog_sources:
+        if src["source_id"] in seen:
+            continue
+        seen.add(src["source_id"])
+        items.append({
+            "source_id": src["source_id"],
+            "authority_code": src["authority_code"],
+            "authority_label": src["authority_label"],
+            "edition_label": src["edition_label"],
+            "title": src["title"],
+            "pdf_filename": src["pdf_filename"],
+            "catalog_managed": True,
+        })
+    return items
+
+
+def active_beta_source_ids():
+    return tuple(item["source_id"] for item in active_beta_sources_summary())
+
+
+def is_allowed_source(source_id):
+    if not isinstance(source_id, str):
+        return False
+    if source_id in ALLOWED:
+        return True
+    try:
+        return source_id in active_beta_source_ids()
+    except BetaRefused:
+        return False
+
+
 def approved_source(source_id):
-    require(source_id in ALLOWED, "private_beta_source_not_allowed")
-    registry = load_registry(REGISTRY)
-    source = (registry.get("sources") or {}).get(source_id)
-    require(isinstance(source, dict) and source.get("enabled") is True,
-            "source_not_enabled")
-    code = "APP" + source_id.rsplit("APP", 1)[1]
-    url = source.get("canonical_url")
-    require(isinstance(url, str), "official_url_missing")
-    parsed = urllib.parse.urlparse(url)
-    require(parsed.scheme == "https" and parsed.netloc == "www.bd.gov.hk"
-            and not parsed.query and not parsed.fragment
-            and parsed.path.endswith("/APP/" + code + ".pdf"),
-            "official_source_url_refused")
-    config = source.get("canonical_text_ingestion") or {}
-    canonical = "Current/APP/" + code + ".pdf"
-    require(config.get("enabled") is True
-            and config.get("controller_environment") == "staging"
-            and config.get("source") == canonical
-            and config.get("db_container") == STAGING_DB_CONTAINER
-            and config.get("remote") == "gdrive-bd-write:"
-            and config.get("allow_production_write") is False,
-            "canonical_staging_config_refused")
-    baseline = load_expected_baseline(STATE_ROOT, source_id)
-    return {
-        "source_id": source_id,
-        "title": source.get("title") or code,
-        "official_url": url,
-        "canonical_source": canonical,
-        "checksum": baseline["sha256"],
-        "approved_baseline": True,
-        "revision_date": "NOT_VERIFIED",
-        "currentness_verified": False,
-    }
+    if source_id in ALLOWED:
+        registry = load_registry(REGISTRY)
+        source = (registry.get("sources") or {}).get(source_id)
+        require(isinstance(source, dict) and source.get("enabled") is True,
+                "source_not_enabled")
+        code = "APP" + source_id.rsplit("APP", 1)[1]
+        url = source.get("canonical_url")
+        require(isinstance(url, str), "official_url_missing")
+        parsed = urllib.parse.urlparse(url)
+        require(parsed.scheme == "https" and parsed.netloc == "www.bd.gov.hk"
+                and not parsed.query and not parsed.fragment
+                and parsed.path.endswith("/APP/" + code + ".pdf"),
+                "official_source_url_refused")
+        config = source.get("canonical_text_ingestion") or {}
+        canonical = "Current/APP/" + code + ".pdf"
+        require(config.get("enabled") is True
+                and config.get("controller_environment") == "staging"
+                and config.get("source") == canonical
+                and config.get("db_container") == STAGING_DB_CONTAINER
+                and config.get("remote") == "gdrive-bd-write:"
+                and config.get("allow_production_write") is False,
+                "canonical_staging_config_refused")
+        baseline = load_expected_baseline(STATE_ROOT, source_id)
+        return {
+            "source_id": source_id,
+            "title": source.get("title") or code,
+            "authority_code": "BD",
+            "edition_label": "PNAP " + code,
+            "official_url": url,
+            "canonical_source": canonical,
+            "pdf_filename": code + ".pdf",
+            "checksum": baseline["sha256"],
+            "approved_baseline": True,
+            "catalog_managed": False,
+            "revision_date": "NOT_VERIFIED",
+            "currentness_verified": False,
+        }
+    try:
+        return catalog.resolve_verified_catalog_source(source_id)
+    except catalog.CatalogRefused as exc:
+        if str(exc) in (
+            "invalid_catalog_source_id",
+            "catalog_source_not_enabled",
+            "catalog_source_not_ingested_in_staging",
+        ):
+            raise BetaRefused("private_beta_source_not_allowed") from None
+        raise BetaRefused(str(exc)) from None
 
 
-def validated_evidence(rows):
+def validated_evidence(rows, *, allow_structured_table=False):
     require(bool(rows), "no_evidence_for_requested_source")
+    allowed_origins = (
+        ("native_text", "structured_table")
+        if allow_structured_table
+        else ("native_text",)
+    )
     evidence = []
     for rank, row in enumerate(rows, 1):
-        require(row.get("evidence_origin") == "native_text"
+        require(row.get("evidence_origin") in allowed_origins
                 and row.get("evidence_tier") == "primary"
                 and row.get("retrieval_role") == "text-primary",
                 "unapproved_evidence_role")
@@ -165,19 +244,36 @@ def build_packet(source_id, question, limit=DEFAULT_TOP_K):
     require(type(limit) is int and 3 <= limit <= 8, "top_k_out_of_range")
     guard = check_checkout()
     source = approved_source(source_id)
-    integrity = validate_integrity(
-        parse_integrity_payload(
-            run_staging_query(build_integrity_sql(source["checksum"]))
-        ),
-        source["canonical_source"],
-    )
+    if source.get("catalog_managed") is True:
+        try:
+            integrity = catalog.validate_catalog_integrity(
+                parse_integrity_payload(
+                    run_staging_query(
+                        catalog.build_catalog_integrity_sql(source["checksum"])
+                    )
+                ),
+                source["source_id"],
+                source["canonical_source"],
+            )
+        except catalog.CatalogRefused as exc:
+            raise BetaRefused(str(exc)) from None
+    else:
+        integrity = validate_integrity(
+            parse_integrity_payload(
+                run_staging_query(build_integrity_sql(source["checksum"]))
+            ),
+            source["canonical_source"],
+        )
     vector = embed_query(question, DEFAULT_EMBED_URL)
     rows = parse_rows(
         run_staging_query(
             build_retrieval_sql(source["checksum"], vector, limit)
         )
     )
-    evidence = validated_evidence(rows)
+    evidence = validated_evidence(
+        rows,
+        allow_structured_table=(source.get("catalog_managed") is True),
+    )
     coverage = retrieval_coverage(integrity, evidence)
     return {
         "version": VERSION,
@@ -358,14 +454,15 @@ def render(packet, draft=None, full_evidence=False):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Read-only private Staging Q&A over APP145 or APP149")
+        description="Read-only private Staging Q&A over approved Staging Beta sources")
     parser.add_argument("question")
-    parser.add_argument("--source", choices=ALLOWED, required=True)
+    parser.add_argument("--source", required=True)
     parser.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     parser.add_argument("--full-evidence", action="store_true")
     parser.add_argument("--generate-answer", action="store_true")
     parser.add_argument("--confirm-external-api", action="store_true")
     args = parser.parse_args()
+    require(is_allowed_source(args.source), "private_beta_source_not_allowed")
     require(not args.confirm_external_api or args.generate_answer,
             "external_api_confirmation_without_generation")
     require(not args.generate_answer or args.confirm_external_api,

@@ -11,6 +11,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import html as html_lib
 import json
 import math
 import os
@@ -32,6 +33,7 @@ FEEDBACK_PATH = Path("/var/lib/jason-os/private-beta-staging/feedback.jsonl")
 APPROVED_PDF_DIR = Path("/var/lib/jason-os/private-beta-staging/approved-pdfs")
 MAX_REQUEST_BYTES = 4096
 MAX_FEEDBACK_CHARS = 1000
+MAX_MULTI_SOURCE_EVIDENCE = 24
 FEEDBACK_TYPES = frozenset(("answer_wrong", "source_outdated", "card_idea", "other"))
 
 # Immutable INITIAL pack from the owner-accepted R01-R05 historical candidates,
@@ -124,12 +126,74 @@ def reviewed_test_pack(data, recent_requests, pack_path, pdf_dir, download=False
 
 
 AUTO_SCOPE = "AUTO_APPROVED"
+AUTHORITY_SCOPE_PREFIX = "AUTHORITY:"
+
+
+def _resolve_ask_scope(source_id):
+    active = qa.active_beta_sources_summary()
+    active_ids = tuple(item["source_id"] for item in active)
+    if source_id == AUTO_SCOPE:
+        title = (
+            "自動搜尋已核准的 APP145／APP149"
+            if len(active_ids) == 2
+            else "自動搜尋所有已核准文件（共 " + str(len(active_ids)) + " 份）"
+        )
+        return active_ids, title, True
+    if source_id.startswith(AUTHORITY_SCOPE_PREFIX):
+        authority_code = source_id[len(AUTHORITY_SCOPE_PREFIX):]
+        matched = [item for item in active if item.get("authority_code") == authority_code]
+        if not matched:
+            raise UIRefused("source_not_allowed")
+        label = matched[0].get("authority_label") or authority_code
+        title = "按部門搜尋：" + label + "（共 " + str(len(matched)) + " 份）"
+        return tuple(item["source_id"] for item in matched), title, True
+    if source_id in active_ids:
+        return (source_id,), None, False
+    raise UIRefused("source_not_allowed")
+
+
+def render_ui_html(nonce):
+    raw_html = PAGE_PATH.read_text(encoding="utf-8").replace("__NONCE__", nonce)
+    active = qa.active_beta_sources_summary()
+    catalog_items = [item for item in active if item.get("catalog_managed") is True]
+    if not catalog_items:
+        return raw_html.replace("<!--__EXTRA_SOURCE_OPTIONS__-->", "")
+
+    # Build department filter options + verified catalog source options safely.
+    by_authority = {}
+    authority_labels = {}
+    for item in active:
+        code = item.get("authority_code") or "Other"
+        by_authority[code] = by_authority.get(code, 0) + 1
+        authority_labels.setdefault(code, item.get("authority_label") or code)
+
+    extra_lines = []
+    for code, count in by_authority.items():
+        opt_value = html_lib.escape(AUTHORITY_SCOPE_PREFIX + code, quote=True)
+        opt_label = html_lib.escape(
+            "按部門搜尋：" + authority_labels[code] + "（" + str(count) + " 份）"
+        )
+        extra_lines.append(f'                <option value="{opt_value}">{opt_label}</option>')
+    for item in catalog_items:
+        opt_value = html_lib.escape(item["source_id"], quote=True)
+        opt_label = html_lib.escape(
+            "只搜尋 [" + item["authority_code"] + "] " + item["edition_label"]
+        )
+        extra_lines.append(f'                <option value="{opt_value}">{opt_label}</option>')
+
+    rendered = raw_html.replace(
+        "自動搜尋所有已核准文件（APP145 + APP149）",
+        "自動搜尋所有已核准文件（共 " + str(len(active)) + " 份）",
+        1,
+    )
+    return rendered.replace("<!--__EXTRA_SOURCE_OPTIONS__-->", "\n".join(extra_lines), 1)
 
 
 def ask_evidence(data):
-    """Question-first auto search across only the two approved Beta sources.
+    """Question-first auto search across all active Staging-verified sources.
 
-    Keep the existing one-source path for backward-compatible manual filters.
+    Keep the existing one-source path for backward-compatible manual filters
+    and add multi-agency department filters (AUTHORITY:<CODE>).
     The frozen retrieval primitives and their per-source integrity checks stay
     unchanged. Global ranking is by comparable cosine distance, not a verdict
     on semantic correctness or current legal applicability.
@@ -139,13 +203,12 @@ def ask_evidence(data):
         raise UIRefused("invalid_query_fields")
     question = data["question"]
     source_id = data.get("source", AUTO_SCOPE)
-    if not isinstance(source_id, str) or (
-            source_id != AUTO_SCOPE and source_id not in qa.ALLOWED):
+    if not isinstance(source_id, str):
         raise UIRefused("source_not_allowed")
+    scope, scope_title, multi_source = _resolve_ask_scope(source_id)
     if not isinstance(question, str) or not 5 <= len(question.strip()) <= 1200:
         raise UIRefused("invalid_question_length")
     question = question.strip()
-    scope = qa.ALLOWED if source_id == AUTO_SCOPE else (source_id,)
     # Fail closed: no partial result if a required approved source cannot pass
     # its existing checksum/index/Staging checks. Never silently omit it.
     packets = [qa.build_packet(sid, question) for sid in scope]
@@ -156,26 +219,35 @@ def ask_evidence(data):
         if ref["source_id"] != expected_source_id:
             raise UIRefused("unexpected_source")
         coverage = packet["retrieval_coverage"]
-        descriptions.append({
+        desc = {
             "source_id": ref["source_id"],
             "title": ref["title"],
             "official_url": ref["official_url"],
             "revision_date": ref["revision_date"],
             "sha256": ref["checksum"],
             "coverage": coverage,
-        })
+        }
+        if ref.get("authority_code"):
+            desc["authority_code"] = ref["authority_code"]
+        if ref.get("edition_label"):
+            desc["edition_label"] = ref["edition_label"]
+        if ref.get("applicability_warning"):
+            desc["applicability_warning"] = ref["applicability_warning"]
+        descriptions.append(desc)
         for item in packet["evidence"]:
             distance = item.get("distance")
-            if source_id == AUTO_SCOPE:
+            if multi_source:
                 if type(distance) not in (int, float) or not math.isfinite(distance):
                     raise UIRefused("invalid_retrieval_distance")
             ranked.append((distance if distance is not None else 0,
                            ref["source_id"], item["chunk_id"], ref, item))
-    if source_id == AUTO_SCOPE:
+    if multi_source:
         ranked.sort(key=lambda row: (row[0], row[1], row[2]))
+        if len(scope) > 2 and len(ranked) > MAX_MULTI_SOURCE_EVIDENCE:
+            ranked = ranked[:MAX_MULTI_SOURCE_EVIDENCE]
     evidence = []
     for rank, (_, sid, _, ref, item) in enumerate(ranked, 1):
-        evidence.append({
+        ev_entry = {
             "id": "S" + str(rank),
             # S-ID inside its own source packet; AUTO global IDs may differ.
             "source_evidence_id": item["id"],
@@ -185,7 +257,12 @@ def ask_evidence(data):
             "source_id": sid,
             "source_title": ref["title"],
             "source_url": ref["official_url"] + "#page=" + str(item["page"]),
-        })
+        }
+        if ref.get("authority_code"):
+            ev_entry["authority_code"] = ref["authority_code"]
+        if ref.get("edition_label"):
+            ev_entry["edition_label"] = ref["edition_label"]
+        evidence.append(ev_entry)
     decision = next((result for p in packets
                      if (result := qa.currentness_abstention(p)) is not None), None)
     total = sum(d["coverage"]["indexed_chunks"] for d in descriptions)
@@ -196,9 +273,9 @@ def ask_evidence(data):
         "complete_index_coverage": all(
             d["coverage"]["complete_index_coverage"] for d in descriptions),
     }
-    selected = descriptions[0] if source_id != AUTO_SCOPE else {
-        "source_id": AUTO_SCOPE,
-        "title": "自動搜尋已核准的 APP145／APP149",
+    selected = descriptions[0] if not multi_source else {
+        "source_id": source_id,
+        "title": scope_title,
         "official_url": "",
         "revision_date": "NOT_VERIFIED",
         "sha256": "",
@@ -218,6 +295,18 @@ def ask_evidence(data):
         "ai_answer_generated": False,
         "production_write": False,
     }
+
+
+def _approved_pdf_filename(source_id):
+    if source_id in qa.ALLOWED:
+        return "APP" + source_id.rsplit("APP", 1)[-1] + ".pdf"
+    for item in qa.active_beta_sources_summary():
+        if item["source_id"] == source_id:
+            try:
+                return qa.catalog.validate_pdf_filename(item.get("pdf_filename"))
+            except qa.catalog.CatalogRefused:
+                raise UIRefused("quote_preview_untrusted_source") from None
+    raise UIRefused("quote_preview_untrusted_source")
 
 
 def preview_selected_quote(data, recent_requests, pdf_dir=APPROVED_PDF_DIR):
@@ -248,12 +337,12 @@ def preview_selected_quote(data, recent_requests, pdf_dir=APPROVED_PDF_DIR):
         raise UIRefused("unknown_quote_preview_evidence")
     sid = evidence.get("source_id")
     local_eid = evidence.get("source_evidence_id")
-    if sid not in qa.ALLOWED or not isinstance(local_eid, str):
+    if not qa.is_allowed_source(sid) or not isinstance(local_eid, str):
         raise UIRefused("quote_preview_untrusted_source")
     original_dir = Path(pdf_dir)
     if original_dir.is_symlink() or not original_dir.is_dir():
         raise UIRefused("approved_pdf_cache_unavailable")
-    original = original_dir / ("APP" + sid.rsplit("APP", 1)[-1] + ".pdf")
+    original = original_dir / _approved_pdf_filename(sid)
     if original.is_symlink() or not original.is_file():
         raise UIRefused("approved_pdf_copy_unavailable")
     result = kb02.build_review_preview(
@@ -368,7 +457,10 @@ class PrivateBetaHandler(BaseHTTPRequestHandler):
         if self.path != "/":
             return self.respond(404, {"error": "not_found"})
         nonce = secrets.token_urlsafe(24)
-        html = PAGE_PATH.read_text(encoding="utf-8").replace("__NONCE__", nonce)
+        try:
+            html = render_ui_html(nonce)
+        except (OSError, qa.BetaRefused, UIRefused):
+            return self.respond(503, {"error": "staging_backend_unavailable"})
         self.respond(200, html.encode("utf-8"), "text/html; charset=utf-8", nonce)
 
     def read_data(self):

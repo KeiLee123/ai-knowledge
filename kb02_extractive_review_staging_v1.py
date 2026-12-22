@@ -69,7 +69,7 @@ def build_review_preview(source_id, question, selections, original_pdf_path):
     whose S-IDs, Chunk IDs and source SHA must match the original PDF again.
     The selection MUST NOT be inferred from similarity ranking or an LLM.
     """
-    require(isinstance(source_id, str) and source_id in qa.ALLOWED,
+    require(isinstance(source_id, str) and qa.is_allowed_source(source_id),
             "source_not_allowed")
     require(isinstance(question, str) and 5 <= len(question.strip()) <= 1200,
             "invalid_question")
@@ -90,7 +90,11 @@ def build_review_preview(source_id, question, selections, original_pdf_path):
     currentness = qa.currentness_abstention(packet)
     if currentness is not None:
         return _base_response(currentness["status"], currentness["answer"], packet)
-    if packet.get("retrieval_coverage", {}).get("complete_index_coverage") is not True:
+    complete_coverage = (
+        packet.get("retrieval_coverage", {}).get("complete_index_coverage") is True
+    )
+    is_catalog_source = packet["source"].get("catalog_managed") is True
+    if not complete_coverage and not is_catalog_source:
         return _base_response(
             "EVIDENCE_ONLY_REVIEW_REQUIRED",
             "索引覆蓋尚未完整，不能展示為已核實的引文式回答；請核對完整原文。",
@@ -109,10 +113,15 @@ def build_review_preview(source_id, question, selections, original_pdf_path):
         checked.append(verify_quote(
             packet, trusted, choice["evidence_id"], choice["quote"],
             original_pdf_path))
+    message = (
+        "以下僅是已核對來源和頁碼的原文摘錄。"
+        "與問題的直接相關性、例外及現行法律適用性仍須人工核對。"
+    )
+    if not complete_coverage and is_catalog_source:
+        message += "（此多頁文件僅檢索部分片段，核對只確認所選引文的原始頁碼。）"
     result = _base_response(
         "EXTRACTIVE_QUOTES_REVIEW_REQUIRED",
-        "以下僅是已核對來源和頁碼的原文摘錄。"
-        "與問題的直接相關性、例外及現行法律適用性仍須人工核對。",
+        message,
         packet,
     )
     result["verified_quotes"] = checked

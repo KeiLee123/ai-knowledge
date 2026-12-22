@@ -18,8 +18,10 @@ from urllib.parse import urlsplit
 
 import pymupdf
 
+import beta_source_catalog_staging_v1 as catalog
+
 ALLOWED = frozenset(("BD_PNAP_APP145", "BD_PNAP_APP149"))
-MAX_PDF_BYTES = 25 * 1024 * 1024
+MAX_PDF_BYTES = 60 * 1024 * 1024
 MAX_QUOTE_CHARS = 1500
 
 
@@ -41,19 +43,39 @@ def _source_identity(source):
     require(isinstance(source, dict) and source.get("approved_baseline") is True,
             "trusted_approved_source_required")
     sid = source.get("source_id")
-    require(isinstance(sid, str) and sid in ALLOWED,
+    require(isinstance(sid, str), "source_not_allowlisted")
+    if sid in ALLOWED:
+        checksum = source.get("checksum")
+        require(isinstance(checksum, str) and re.fullmatch(r"[0-9a-f]{64}", checksum),
+                "invalid_source_checksum")
+        url = source.get("official_url")
+        require(isinstance(url, str), "invalid_official_url")
+        parsed = urlsplit(url)
+        code = sid.rsplit("APP", 1)[-1]
+        require(parsed.scheme == "https" and parsed.netloc == "www.bd.gov.hk"
+                and not parsed.query and not parsed.fragment
+                and parsed.path.endswith("/APP/APP" + code + ".pdf"),
+                "invalid_official_url")
+        return sid, checksum, url
+
+    require(source.get("catalog_managed") is True, "source_not_allowlisted")
+    try:
+        loaded = catalog.load_catalog()
+    except catalog.CatalogRefused:
+        raise CitationRefused("source_not_allowlisted") from None
+    entry = loaded["sources"].get(sid)
+    require(isinstance(entry, dict) and entry.get("enabled") is True,
             "source_not_allowlisted")
     checksum = source.get("checksum")
     require(isinstance(checksum, str) and re.fullmatch(r"[0-9a-f]{64}", checksum),
             "invalid_source_checksum")
     url = source.get("official_url")
-    require(isinstance(url, str), "invalid_official_url")
-    parsed = urlsplit(url)
-    code = sid.rsplit("APP", 1)[-1]
-    require(parsed.scheme == "https" and parsed.netloc == "www.bd.gov.hk"
-            and not parsed.query and not parsed.fragment
-            and parsed.path.endswith("/APP/APP" + code + ".pdf"),
+    require(isinstance(url, str) and url == entry["official_url"],
             "invalid_official_url")
+    try:
+        catalog.validate_official_pdf_url(url, entry["allowed_hosts"])
+    except catalog.CatalogRefused:
+        raise CitationRefused("invalid_official_url") from None
     return sid, checksum, url
 
 
