@@ -397,6 +397,9 @@
         if (source.applicability_warning) {
           doc.appendChild(element("p", "disclaimer", source.applicability_warning));
         }
+        if (source.ocr_used === true) {
+          doc.appendChild(element("p", "small", "索引方式：本機受控 OCR（掃描版 PDF，關鍵數字與條文須直接核對原頁圖片）。"));
+        }
         doc.appendChild(element("p", "source-review", "官方來源已核對身份；現行適用性仍未獨立確認。"));
         sourcePanel.appendChild(doc);
       });
@@ -449,7 +452,8 @@
         sourceLink.rel = "noopener noreferrer";
         head.appendChild(sourceLink);
         card.appendChild(head);
-        var chunkMeta = "Chunk #" + item.chunk_id + " · 原文資料";
+        var isOcrChunk = item.evidence_origin === "ocr_text" || item.evidence_origin === "fused_text";
+        var chunkMeta = "Chunk #" + item.chunk_id + (isOcrChunk ? " · OCR 掃描辨識文字（請核對原頁 PDF 圖片）" : " · 原文資料");
         if (item.edition_label) chunkMeta = item.edition_label + " · " + chunkMeta;
         card.appendChild(element("p", "small", chunkMeta));
         var preview = item.content.length > 360 ? item.content.slice(0, 360) + "…" : item.content;
@@ -462,7 +466,11 @@
         }
         // Explicit user-chosen source excerpt; no ranked passage is silently
         // promoted into an answer. The server re-queries and verifies the PDF.
-        if (!refused) {
+        if (!refused && isOcrChunk) {
+          card.appendChild(element("p", "hint",
+            "此片段來自掃描版 PDF 的本機受控 OCR 辨識，不具原檔內嵌文字層；" +
+            "請點擊上方「核對原始頁面」直接核對官方 PDF 原頁圖片。"));
+        } else if (!refused) {
           var review = element("details", "citation-review");
           review.appendChild(element("summary", "",
             "核實選定的原文引文（並非專業答案）"));

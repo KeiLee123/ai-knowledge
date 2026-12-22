@@ -186,13 +186,14 @@ def approved_source(source_id):
         raise BetaRefused(str(exc)) from None
 
 
-def validated_evidence(rows, *, allow_structured_table=False):
+def validated_evidence(rows, *, allow_structured_table=False, allow_ocr_text=False):
     require(bool(rows), "no_evidence_for_requested_source")
-    allowed_origins = (
-        ("native_text", "structured_table")
-        if allow_structured_table
-        else ("native_text",)
-    )
+    allowed_origins = ["native_text"]
+    if allow_structured_table:
+        allowed_origins.append("structured_table")
+    if allow_ocr_text:
+        allowed_origins.extend(["ocr_text", "fused_text"])
+    allowed_origins = tuple(allowed_origins)
     evidence = []
     for rank, row in enumerate(rows, 1):
         require(row.get("evidence_origin") in allowed_origins
@@ -211,6 +212,7 @@ def validated_evidence(rows, *, allow_structured_table=False):
             "chunk_id": row["chunk_id"],
             "page": row["page_start"],
             "distance": row["cosine_distance"],
+            "evidence_origin": row["evidence_origin"],
             "content": row["content"],
         })
     return evidence
@@ -244,12 +246,15 @@ def build_packet(source_id, question, limit=DEFAULT_TOP_K):
     require(type(limit) is int and 3 <= limit <= 8, "top_k_out_of_range")
     guard = check_checkout()
     source = approved_source(source_id)
+    allow_ocr = source.get("catalog_managed") is True and source.get("ocr_used") is True
     if source.get("catalog_managed") is True:
         try:
             integrity = catalog.validate_catalog_integrity(
                 parse_integrity_payload(
                     run_staging_query(
-                        catalog.build_catalog_integrity_sql(source["checksum"])
+                        catalog.build_catalog_integrity_sql(
+                            source["checksum"], allow_ocr=allow_ocr
+                        )
                     )
                 ),
                 source["source_id"],
@@ -273,6 +278,7 @@ def build_packet(source_id, question, limit=DEFAULT_TOP_K):
     evidence = validated_evidence(
         rows,
         allow_structured_table=(source.get("catalog_managed") is True),
+        allow_ocr_text=allow_ocr,
     )
     coverage = retrieval_coverage(integrity, evidence)
     return {

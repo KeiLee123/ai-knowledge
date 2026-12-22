@@ -233,6 +233,8 @@ def ask_evidence(data):
             desc["edition_label"] = ref["edition_label"]
         if ref.get("applicability_warning"):
             desc["applicability_warning"] = ref["applicability_warning"]
+        if ref.get("ocr_used") is True:
+            desc["ocr_used"] = True
         descriptions.append(desc)
         for item in packet["evidence"]:
             distance = item.get("distance")
@@ -262,6 +264,8 @@ def ask_evidence(data):
             ev_entry["authority_code"] = ref["authority_code"]
         if ref.get("edition_label"):
             ev_entry["edition_label"] = ref["edition_label"]
+        if item.get("evidence_origin"):
+            ev_entry["evidence_origin"] = item["evidence_origin"]
         evidence.append(ev_entry)
     decision = next((result for p in packets
                      if (result := qa.currentness_abstention(p)) is not None), None)

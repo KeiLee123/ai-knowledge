@@ -41,13 +41,15 @@ sources:
     topic: means-of-escape-1996
     document_type: code-of-practice
     title: "Code of Practice for the Provision of Means of Escape in Case of Fire 1996"
-    edition_label: "MOE 1996 (Historical / Cap. 572)"
+    edition_label: "MOE 1996 (Historical / Cap. 572 · OCR)"
     official_url: "https://www.bd.gov.hk/doc/en/resources/codes-and-references/code-and-design-manuals/MOE1996_e.pdf"
     allowed_hosts:
       - www.bd.gov.hk
     pdf_filename: "BD_COP_MOE_1996.pdf"
     language: en
-    applicability_warning: "歷史守則（MOE 1996）：主要用於舊樓／第 572 章歷史比對，新建樓宇及現行要求請另行核對 FS Code 2011 及屋宇署最新規定。"
+    ocr_allowed: true
+    ocr_languages: "eng"
+    applicability_warning: "歷史守則（MOE 1996，掃描版受控 OCR）：主要用於舊樓／第 572 章歷史比對；數字與條文須直接核對原版 PDF 頁面圖片，新建樓宇及現行要求請另行核對 FS Code 2011 及屋宇署最新規定。"
 
   BD_COP_MBIS_MWIS_2023:
     enabled: true

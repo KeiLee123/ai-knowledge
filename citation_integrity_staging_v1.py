@@ -152,6 +152,8 @@ def verify_quote(packet, trusted_source, evidence_id, quote, original_pdf_path):
     """
     sid, checksum, url = _source_identity(trusted_source)
     ev = _checked_evidence(packet, sid, checksum, url, evidence_id)
+    require(ev.get("evidence_origin") not in ("ocr_text", "fused_text"),
+            "ocr_quote_requires_visual_pdf_review")
     require(isinstance(quote, str) and 16 <= len(quote) <= MAX_QUOTE_CHARS
             and "\x00" not in quote, "invalid_quote_length_or_text")
     literal = normalize(quote)

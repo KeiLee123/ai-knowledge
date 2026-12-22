@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pymupdf
 
+import augment_ocr_v2 as ocr_stage
 import beta_source_catalog_staging_v1 as catalog
 from build_multimodal_chunks_v2 import (
     DEFAULT_OVERLAP_CHARS,
@@ -66,6 +67,11 @@ MAX_PDF_BYTES = 60 * 1024 * 1024
 MAX_DOCUMENT_PAGES = 1200
 EXTRACTION_BATCH_PAGES = 25
 MIN_TEXT_COVERAGE_RATIO = 0.15
+DEFAULT_OCR_DPI = 250
+DEFAULT_TESSDATA_CANDIDATES = (
+    "/usr/share/tesseract-ocr/5/tessdata",
+    "/usr/share/tesseract-ocr/4.00/tessdata",
+)
 
 
 class CatalogIngestRefused(RuntimeError):
@@ -169,6 +175,18 @@ def _split_oversized_text(text, max_chars=MAX_CHUNK_CHARS):
     return parts
 
 
+def _resolve_tessdata(explicit_tessdata=None):
+    if explicit_tessdata:
+        path = Path(explicit_tessdata)
+        _require(path.is_dir() and not path.is_symlink(), "tessdata_directory_invalid")
+        return str(path)
+    for candidate in DEFAULT_TESSDATA_CANDIDATES:
+        path = Path(candidate)
+        if path.is_dir() and not path.is_symlink():
+            return str(path)
+    return None
+
+
 def extract_and_chunk_pdf(
     pdf_path,
     entry,
@@ -176,14 +194,51 @@ def extract_and_chunk_pdf(
     batch_pages=EXTRACTION_BATCH_PAGES,
     target_chars=DEFAULT_TARGET_CHARS,
     overlap_chars=DEFAULT_OVERLAP_CHARS,
+    enable_ocr=False,
+    ocr_languages=None,
+    ocr_dpi=DEFAULT_OCR_DPI,
+    tessdata=None,
 ):
-    """Run batched Document v2 extraction + primary chunking with quality metrics."""
+    """Run batched Document v2 extraction (+ optional controlled OCR) and chunking."""
+    if enable_ocr:
+        _require(
+            entry.get("ocr_allowed") is True,
+            "ocr_not_allowed_for_catalog_source",
+        )
+        _require(
+            type(ocr_dpi) is int and 150 <= ocr_dpi <= 400,
+            "ocr_dpi_out_of_range",
+        )
+        lang_spec = (
+            ocr_languages
+            if ocr_languages is not None
+            else (entry.get("ocr_languages") or "eng")
+        )
+        _require(
+            isinstance(lang_spec, str)
+            and catalog.OCR_LANG_RE.fullmatch(lang_spec) is not None,
+            "invalid_ocr_languages",
+        )
+        resolved_tessdata = _resolve_tessdata(tessdata)
+        ocr_stage.validate_languages(lang_spec)
+        ocr_engine_version = ocr_stage.tesseract_version()
+    else:
+        lang_spec = None
+        resolved_tessdata = None
+        ocr_engine_version = None
+
     info = inspect_pdf_basics(pdf_path)
     page_count = info["page_count"]
     all_chunks = []
     native_text_pages = 0
+    ocr_recovered_pages = 0
     zero_text_pages = 0
     counts_by_origin = {}
+    allowed_origins = (
+        ("native_text", "structured_table", "ocr_text", "fused_text")
+        if enable_ocr
+        else ("native_text", "structured_table")
+    )
 
     if page_count <= batch_pages:
         page_batches = [None]
@@ -195,12 +250,51 @@ def extract_and_chunk_pdf(
 
     for batch in page_batches:
         manifest = build_manifest(Path(pdf_path), selected_pages=batch)
+        if enable_ocr:
+            for unit in manifest.get("units") or []:
+                if (
+                    unit.get("unit_type") == "page"
+                    and not unit.get("blank")
+                    and unit.get("vector_candidate") is True
+                ):
+                    unit["ocr_candidate"] = True
+            units = manifest.get("units") or []
+            if units:
+                first_pg = units[0].get("page_number")
+                last_pg = units[-1].get("page_number")
+                cand_count = sum(
+                    1
+                    for u in units
+                    if u.get("ocr_candidate") and not u.get("blank")
+                )
+                print(
+                    f"OCR batch pages {first_pg}..{last_pg}/{page_count} "
+                    f"(candidates={cand_count}, lang={lang_spec}, dpi={ocr_dpi})",
+                    flush=True,
+                )
+            manifest = ocr_stage.augment_manifest(
+                manifest,
+                Path(pdf_path),
+                languages=lang_spec,
+                dpi=ocr_dpi,
+                tessdata=resolved_tessdata,
+            )
+
         for unit in manifest.get("units") or []:
-            chars = int(unit.get("text_chars") or 0)
-            if chars > 0:
+            native_chars = int(unit.get("text_chars") or 0)
+            ocr_info = unit.get("ocr") or {}
+            ocr_chars = (
+                int(ocr_info.get("text_chars") or 0)
+                if ocr_info.get("status") == "text_recovered"
+                else 0
+            )
+            if native_chars > 0:
                 native_text_pages += 1
+            elif ocr_chars > 0:
+                ocr_recovered_pages += 1
             else:
                 zero_text_pages += 1
+
         batch_chunks = build_chunks(
             manifest,
             target_chars=target_chars,
@@ -210,7 +304,7 @@ def extract_and_chunk_pdf(
             meta = dict(chunk.get("metadata") or {})
             origin = meta.get("evidence_origin")
             tier = meta.get("evidence_tier")
-            if origin not in ("native_text", "structured_table") or tier != "primary":
+            if origin not in allowed_origins or tier != "primary":
                 continue
             page_start = chunk.get("page_start")
             _require(
@@ -238,20 +332,34 @@ def extract_and_chunk_pdf(
                     "metadata": chunk_meta,
                 })
 
-    text_coverage_ratio = round(native_text_pages / page_count, 4)
+    effective_text_pages = native_text_pages + ocr_recovered_pages
+    text_coverage_ratio = round(effective_text_pages / page_count, 4)
     _require(bool(all_chunks), "no_primary_chunks_extracted")
     _require(
         text_coverage_ratio >= MIN_TEXT_COVERAGE_RATIO,
         "pdf_text_coverage_too_low_ocr_required",
     )
+    ocr_used = bool(
+        enable_ocr
+        and (
+            counts_by_origin.get("ocr_text", 0) > 0
+            or counts_by_origin.get("fused_text", 0) > 0
+        )
+    )
     quality = {
         "page_count": page_count,
         "native_text_pages": native_text_pages,
+        "ocr_recovered_pages": ocr_recovered_pages,
         "zero_text_pages": zero_text_pages,
         "text_coverage_ratio": text_coverage_ratio,
         "chunk_count": len(all_chunks),
         "counts_by_origin": counts_by_origin,
+        "ocr_used": ocr_used,
     }
+    if enable_ocr:
+        quality["ocr_engine"] = ocr_engine_version
+        quality["ocr_languages"] = lang_spec
+        quality["ocr_dpi"] = ocr_dpi
     payload = {
         "schema_version": "retrieval-chunks-v2",
         "source_manifest": {
@@ -278,22 +386,28 @@ def build_catalog_transaction_sql(
 ):
     chunks = payload["chunks"]
     _require(len(vectors) == len(chunks), "embedding_count_mismatch")
+    doc_meta_dict = {
+        "synthetic": False,
+        "ingestion_version": catalog.INGESTION_VERSION,
+        "ingester_version": CLI_VERSION,
+        "multimodal": False,
+        "catalog_source_id": entry["source_id"],
+        "authority_code": entry["authority_code"],
+        "edition_label": entry["edition_label"],
+        "canonical_source": entry["canonical_source"],
+        "pdf_filename": entry["pdf_filename"],
+        "page_count": info["page_count"],
+        "retrieval_chunk_count": len(chunks),
+        "evidence_counts": quality["counts_by_origin"],
+        "text_coverage_ratio": quality["text_coverage_ratio"],
+        "ocr_used": bool(quality.get("ocr_used", False)),
+    }
+    if quality.get("ocr_used"):
+        doc_meta_dict["ocr_engine"] = quality.get("ocr_engine")
+        doc_meta_dict["ocr_languages"] = quality.get("ocr_languages")
+        doc_meta_dict["ocr_dpi"] = quality.get("ocr_dpi")
     doc_metadata = json.dumps(
-        {
-            "synthetic": False,
-            "ingestion_version": catalog.INGESTION_VERSION,
-            "ingester_version": CLI_VERSION,
-            "multimodal": False,
-            "catalog_source_id": entry["source_id"],
-            "authority_code": entry["authority_code"],
-            "edition_label": entry["edition_label"],
-            "canonical_source": entry["canonical_source"],
-            "pdf_filename": entry["pdf_filename"],
-            "page_count": info["page_count"],
-            "retrieval_chunk_count": len(chunks),
-            "evidence_counts": quality["counts_by_origin"],
-            "text_coverage_ratio": quality["text_coverage_ratio"],
-        },
+        doc_meta_dict,
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -420,12 +534,17 @@ def install_verified_artifacts(
         "chunk_count": int(integrity["chunk_count"]),
         "counts_by_origin": quality["counts_by_origin"],
         "text_coverage_ratio": quality["text_coverage_ratio"],
+        "ocr_used": bool(quality.get("ocr_used", False)),
         "db_container": STAGING_DB_CONTAINER,
         "db_writer_role": STAGING_DB_WRITER_ROLE,
         "ingested_at_utc": datetime.datetime.now(
             datetime.timezone.utc
         ).isoformat(),
     }
+    if quality.get("ocr_used"):
+        state_payload["ocr_engine"] = quality.get("ocr_engine")
+        state_payload["ocr_languages"] = quality.get("ocr_languages")
+        state_payload["ocr_dpi"] = quality.get("ocr_dpi")
     state_bytes = (
         json.dumps(state_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
@@ -451,12 +570,17 @@ def deactivate_source(source_id, *, state_dir=None):
     return {"source_id": source_id, "removed": True, "database_mutated": False}
 
 
-def build_plan(source_id, entry, *, db_container=STAGING_DB_CONTAINER):
+def build_plan(source_id, entry, *, db_container=STAGING_DB_CONTAINER, enable_ocr=False):
     _require(
         db_container == STAGING_DB_CONTAINER
         and db_container != PRODUCTION_DB_CONTAINER,
         "staging_db_container_only",
     )
+    if enable_ocr:
+        _require(
+            entry.get("ocr_allowed") is True,
+            "ocr_not_allowed_for_catalog_source",
+        )
     return {
         "cli_version": CLI_VERSION,
         "mode": "plan_only",
@@ -474,6 +598,9 @@ def build_plan(source_id, entry, *, db_container=STAGING_DB_CONTAINER):
         "allowed_hosts": entry["allowed_hosts"],
         "pdf_filename": entry["pdf_filename"],
         "canonical_source": entry["canonical_source"],
+        "ocr_allowed": bool(entry.get("ocr_allowed", False)),
+        "ocr_requested": bool(enable_ocr),
+        "ocr_languages": entry.get("ocr_languages", "eng"),
     }
 
 
@@ -497,6 +624,27 @@ def main(argv=None):
         type=Path,
         default=None,
         help="Use an already-downloaded local PDF instead of fetching",
+    )
+    parser.add_argument(
+        "--enable-ocr",
+        action="store_true",
+        help="Explicit opt-in for local Tesseract OCR (only when catalog sets ocr_allowed: true)",
+    )
+    parser.add_argument(
+        "--ocr-languages",
+        default=None,
+        help="Optional Tesseract language spec override (default from catalog entry)",
+    )
+    parser.add_argument(
+        "--ocr-dpi",
+        type=int,
+        default=DEFAULT_OCR_DPI,
+        help=f"Local OCR render DPI, 150-400 (default: {DEFAULT_OCR_DPI})",
+    )
+    parser.add_argument(
+        "--tessdata",
+        default=None,
+        help="Optional Tesseract tessdata directory",
     )
     parser.add_argument(
         "--write",
@@ -564,9 +712,14 @@ def main(argv=None):
         isinstance(entry, dict) and entry.get("enabled") is True,
         "catalog_source_not_found_or_disabled",
     )
+    if args.enable_ocr:
+        _require(
+            entry.get("ocr_allowed") is True,
+            "ocr_not_allowed_for_catalog_source",
+        )
 
     if not args.fetch_official and args.local_pdf is None:
-        plan = build_plan(args.source_id, entry)
+        plan = build_plan(args.source_id, entry, enable_ocr=args.enable_ocr)
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         print("STATUS: PLAN_ONLY_NO_WRITE")
         return
@@ -579,7 +732,14 @@ def main(argv=None):
             pdf_path = args.local_pdf.expanduser().resolve()
             download_meta = None
 
-        info, quality, payload = extract_and_chunk_pdf(pdf_path, entry)
+        info, quality, payload = extract_and_chunk_pdf(
+            pdf_path,
+            entry,
+            enable_ocr=args.enable_ocr,
+            ocr_languages=args.ocr_languages,
+            ocr_dpi=args.ocr_dpi,
+            tessdata=args.tessdata,
+        )
         report = {
             "cli_version": CLI_VERSION,
             "mode": "write" if args.write else "dry_run_extract",
@@ -639,7 +799,11 @@ def main(argv=None):
         execute_transaction(sql, STAGING_DB_CONTAINER, STAGING_DB_WRITER_ROLE)
         integrity = catalog.validate_catalog_integrity(
             parse_integrity_payload(
-                run_staging_query(catalog.build_catalog_integrity_sql(info["sha256"]))
+                run_staging_query(
+                    catalog.build_catalog_integrity_sql(
+                        info["sha256"], allow_ocr=bool(quality.get("ocr_used"))
+                    )
+                )
             ),
             entry["source_id"],
             entry["canonical_source"],
